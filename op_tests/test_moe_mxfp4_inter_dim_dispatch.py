@@ -12,12 +12,12 @@ import aiter
 import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(
-    get_gfx() not in ("gfx942", "gfx950"),
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
     reason="CDNA (gfx942/gfx950) required for MXFP4 MoE dispatch",
 )
 
@@ -84,6 +84,12 @@ def _dispatch(
     ],
 )
 def test_mxfp4_swiglu_dispatch_by_inter_dim_alignment(inter_dim, want):
+    if get_gfx_runtime() == "gfx942":
+        if inter_dim % 128 != 0:
+            with pytest.raises(NotImplementedError, match="inter_dim"):
+                _dispatch(inter_dim=inter_dim)
+            return
+        want = "flydsl"
     meta = _dispatch(inter_dim=inter_dim)
     got = (_stage_backend(meta.stage1), _stage_backend(meta.stage2))
     assert got == (want, want)
@@ -98,6 +104,10 @@ def test_mxfp4_swiglu_dispatch_by_inter_dim_alignment(inter_dim, want):
     ],
 )
 def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError):
+            _dispatch(**kwargs)
+        return
     meta = _dispatch(**kwargs)
     assert _stage_backend(meta.stage2) == "cktile"
 
@@ -115,12 +125,22 @@ def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
     ],
 )
 def test_mxfp4_swiglu_fallback_matches_weight_layout(q_dtype_a, gate_mode, want):
+    if get_gfx_runtime() == "gfx942" and (
+        q_dtype_a != dtypes.bf16 or gate_mode != GateMode.SEPARATED
+    ):
+        with pytest.raises(NotImplementedError):
+            _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
+        return
     meta = _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
     assert _stage_backend(meta.stage2) == want
 
 
 @_SKIP
 def test_mxfp4_swiglu_fp16_output_does_not_use_a16w4():
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError, match="dtype"):
+            _dispatch(dtype=dtypes.fp16)
+        return
     meta = _dispatch(dtype=dtypes.fp16)
     assert _stage_backend(meta.stage2) == "cktile"
 
@@ -141,6 +161,10 @@ def test_mxfp4_swiglu_split_k_does_not_bypass_reroute(monkeypatch):
 
 @_SKIP
 def test_mxfp4_takeover_requires_both_weights_shuffled():
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError, match="preshuffled"):
+            _dispatch(both_weights_shuffled=False)
+        return
     meta = _dispatch(both_weights_shuffled=False)
     assert _stage_backend(meta.stage2) == "cktile"
 
