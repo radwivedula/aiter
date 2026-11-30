@@ -106,6 +106,7 @@ def make_megakernel(
     loc_group2=1,
     g2_early=0,
     g2_early_after=1,
+    lds_interleave2=0,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -132,6 +133,9 @@ def make_megakernel(
 
     ``stream`` (compact only): the dispatch is S1F's producer pipeline
     (config.STREAM).
+
+    ``lds_interleave2``: GEMM2's builder ``lds_soa_load_interleave`` (config.STREAM_TILES
+    sets it per shape).
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -351,6 +355,7 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("ep", EARLY, 1),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
+            ("li", int(lds_interleave2), 0),
         )
         if val != default
     )
@@ -532,7 +537,7 @@ def make_megakernel(
             scatter_cache_policy=SCOPE_SYS,
             defer_ep_wait=DEFER_SC,
             **_placed_kw(b_placed2, loc_group2),
-            **common,
+            **dict(common, lds_soa_load_interleave=int(lds_interleave2)),
         )
         if block != 4 * WAVE or block2 != block:
             raise ValueError(f"expected 4-wave GEMM blocks, got {block}/{block2}")

@@ -187,12 +187,11 @@ class MegaKernel:
                 layout=self.layout,
                 mt_cap=self.mt_cap,
                 stream=self.stream,
-                producers=STREAM_PRODUCERS,
                 b_placed1=placed[0],
                 loc_group1=placed[1],
                 b_placed2=placed[2],
                 loc_group2=placed[3],
-                **self.tile,
+                **dict({"producers": STREAM_PRODUCERS}, **self.tile),
             )
         return self._launches[key]
 

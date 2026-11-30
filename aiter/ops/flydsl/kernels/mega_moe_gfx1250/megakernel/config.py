@@ -370,10 +370,14 @@ def _split_g2_early(config, variants) -> list:
 STREAM = True
 STREAM_PRODUCERS = 128
 STREAM_RUN_ROWS = 8
-#: STREAM's large-tile stages by (hidden, inter): DSV4.1 Flash takes a third
-#: GEMM2 stage, DSR1 (and the rest) a third GEMM1 stage only.
+#: STREAM's large-tile settings by (hidden, inter): DSV4.1 Flash takes a third
+#: GEMM2 stage, DSR1 (and the rest) a third GEMM1 stage only. Kimi-K3 also runs
+#: 64 producers (more CTAs left for the GEMMs) and GEMM2's interleaved LDS SoA
+#: loads: EP4 simulating EP8, 640 tokens per rank, interleaved repeats, -1.3%
+#: and -2.0% on their own against 282.9 us a layer.
 STREAM_TILES = {
     (5120, 2304): dict(num_buffers=3, num_buffers2=3),  # noqa: C408
+    (3584, 3072): dict(num_buffers=3, producers=64, lds_interleave2=1),  # noqa: C408
     None: dict(num_buffers=3),  # noqa: C408
 }
 
