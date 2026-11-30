@@ -21,19 +21,23 @@ from .protocol import (
     src_off,
 )
 
-#: AITER_MEGAKERNEL=1 runs steps of up to SLOTS_TOKENS tokens per rank on
-#: slots and larger steps below COMPACT_MAX_TOKENS on compact; larger steps
-#: run the staged path. A step's size is its receive bound per rank
-#: (``recv_token_bound``, else ``world * max_tokens_per_rank``), the same on
-#: every rank, so every rank picks the same path.
-SLOTS_TOKENS = 512
-#: With IOD-placed weights (AITER_MOE_LOC) slots runs steps of up to this many
-#: tokens per rank, by (hidden, inter): placed, slots claims by IOD domain, and
-#: compact's 128-row tile is faster past it. Where it crosses depends on the
-#: model: compact's fixed cost (every expert's weights read once, the dispatch
-#: ahead of the first m-tile) weighs more with more experts per rank and fewer
-#: rows each. EP4, MoE alone, steady state at the power limit, us/layer, slots /
-#: compact:
+#: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
+#: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
+#: compact; larger steps run the staged path. A step's size is its receive
+#: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
+#: the same on every rank, so every rank picks the same path. The caps are
+#: receive bounds, not tokens per rank: slots' cost follows the rows a rank
+#: receives, so a cap measured at one world size holds at another (a per-rank
+#: cap tuned at EP4 would double the rows slots serves at EP8).
+SLOTS_RECV = 2048
+#: With IOD-placed weights (AITER_MOE_LOC) slots runs steps whose receive
+#: bound is at most this, by (hidden, inter): placed, slots claims by IOD
+#: domain, and compact's 128-row tile is faster past it. Where it crosses
+#: depends on the model: compact's fixed cost (every expert's weights read
+#: once, the dispatch ahead of the first m-tile) weighs more with more experts
+#: per rank and fewer rows each. Measured at world 4 (the caps are 4x the
+#: tokens per rank below). EP4, MoE alone, steady state at the power limit,
+#: us/layer, slots / compact:
 #: - DeepSeek-R1 (recorded routing): 128 tokens 129.6 / 145.9, 192 150.9 /
 #:   154.9, 256 173.5 / 159.3, 384 195.0 / 176.8.
 #: - DSV4.1 Flash (uniform routing): 512 tokens 168.5 / 184.4, 768 173.8 /
@@ -42,11 +46,11 @@ SLOTS_TOKENS = 512
 #:   bound in tokens; us/layer with the bench's glue): 512 138.8 / 165.8,
 #:   640 216.8 / 252.3, 768 150.0 / 171.4 and 230.7 / 256.0, 896 274.1 / 273.6,
 #:   1024 187.1 / 178.1 and 314.6 / 281.8.
-SLOTS_TOKENS_PLACED = {
-    (7168, 2048): 192,  # DeepSeek-R1
-    (5120, 2304): 768,  # DSV4.1 Flash
-    (3584, 3072): 768,  # Kimi-K3
-    None: 256,
+SLOTS_RECV_PLACED = {
+    (7168, 2048): 768,  # DeepSeek-R1
+    (5120, 2304): 3072,  # DSV4.1 Flash
+    (3584, 3072): 3072,  # Kimi-K3
+    None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
 
@@ -103,7 +107,7 @@ def read_megakernel() -> bool:
 
 def slots_reason(config) -> str | None:
     """Why this MegaMoE cannot run the slots megakernel, or None if it can."""
-    if not read_megakernel() or SLOTS_TOKENS <= 0:
+    if not read_megakernel() or SLOTS_RECV <= 0:
         return "AITER_MEGAKERNEL is off"
     from ..s1f_ctl import iod_placement_reason
 
@@ -216,17 +220,19 @@ def _mega_reason(config, t) -> str | None:
 
 
 def slots_tokens(config) -> int:
-    """Tokens per rank slots serves: SLOTS_TOKENS, at most the instance's
+    """Tokens per rank slots serves: its receive cap (SLOTS_RECV, or
+    SLOTS_RECV_PLACED's by shape) over the world size, at most the instance's
     ``max_tokens_per_rank``."""
     from ..s1f_ctl import iod_placement_reason
 
     if iod_placement_reason() is None:
-        cap = SLOTS_TOKENS
+        recv = SLOTS_RECV
     else:
-        cap = SLOTS_TOKENS_PLACED.get(
-            (config.hidden_dim, config.geometry.inter_dim), SLOTS_TOKENS_PLACED[None]
+        recv = SLOTS_RECV_PLACED.get(
+            (config.hidden_dim, config.geometry.inter_dim), SLOTS_RECV_PLACED[None]
         )
-    return min(cap, int(config.geometry.max_tokens_per_rank))
+    per_rank = max(1, recv // config.world_size)
+    return min(per_rank, int(config.geometry.max_tokens_per_rank))
 
 
 def slots_recv_cap(config) -> int:
