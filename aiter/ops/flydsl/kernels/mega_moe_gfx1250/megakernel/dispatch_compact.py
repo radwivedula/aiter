@@ -24,6 +24,7 @@ from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
 from aiter.utility.mx_types import MX_DEFAULT_ROUND_MODE as _MX_ROUND_UP
 from aiter.utility.mx_types import MxDtypeInt as _MxDtype
 
+from .. import tdm_prims as TDM
 from ..compact_plan import _wave32_inclusive_scan_i32
 from ..config import _WAVE_SIZE as WAVE
 from ..config import route_weight_bits
@@ -213,57 +214,72 @@ def produce(kc, n_mine, n_routes):
         _rawbar()
         old_t = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(20))))
         # The last tally CTA reads (and clears) the segment totals and
-        # sends them, tagged per dword, to every peer: X1.
-        if (old_t == T_ - fx.Int32(1)) & (wave == fx.Int32(0)):
-            # Every count load in flight at once (SCOPE_SYS, not
-            # volatile: a volatile load waits before the next).
-            # They sit in this branch, after the tally atomic that
-            # chose the completer, so none can move above it.
-            cws = []
-            cvs = []
-            for j in range_constexpr(SEGS_PAD // 128):
-                for q in range_constexpr(4):
-                    w_ = fx.Int32(SEG_CNT_W) + (
-                        fx.Int32(128 * j + q) + lane * fx.Int32(4)
-                    ) * fx.Int32(SEG_STRIDE)
-                    cws.append(w_)
-                    cvs.append(
-                        fx.Int32(
-                            buffer_load(
-                                rsrc_ctl,
-                                w_,
-                                vec_width=1,
-                                dtype=T.i32,
-                                cache_modifier=SCOPE_SYS,
+        # sends them, tagged per dword, to every peer: X1. Its wave 0 stages
+        # the tagged row in LDS (the histogram is spent by now); then each
+        # wave TDM-stores it to every 4th peer. One bulk transfer per peer
+        # instead of SEGS_PAD / 4 scattered 16 B system stores, which queue
+        # on the fabric (2-node EP8: X1 sent in 8-13 us vs 1-5 on one node;
+        # S1F's plan TDM-stores its row and pays ~2 us across nodes).
+        if old_t == T_ - fx.Int32(1):
+            if wave == fx.Int32(0):
+                # Every count load in flight at once (SCOPE_SYS, not
+                # volatile: a volatile load waits before the next).
+                # They sit in this branch, after the tally atomic that
+                # chose the completer, so none can move above it.
+                cws = []
+                cvs = []
+                for j in range_constexpr(SEGS_PAD // 128):
+                    for q in range_constexpr(4):
+                        w_ = fx.Int32(SEG_CNT_W) + (
+                            fx.Int32(128 * j + q) + lane * fx.Int32(4)
+                        ) * fx.Int32(SEG_STRIDE)
+                        cws.append(w_)
+                        cvs.append(
+                            fx.Int32(
+                                buffer_load(
+                                    rsrc_ctl,
+                                    w_,
+                                    vec_width=1,
+                                    dtype=T.i32,
+                                    cache_modifier=SCOPE_SYS,
+                                )
                             )
                         )
-                    )
-            for j in range_constexpr(SEGS_PAD // 128):
-                cs = []
-                cw = cws[4 * j : 4 * j + 4]
-                for q in range_constexpr(4):
-                    c_ = cvs[4 * j + q]
-                    c_ = fx.Int32((c_ > fx.Int32(0xFFFF)).select(fx.Int32(0xFFFF), c_))
-                    cs.append((tag16 << fx.Int32(16)) | c_)
-                vec = fx.Vector.from_elements(cs, dtype=fx.Int32)
-                for pe in range_constexpr(npes):
-                    rsrc_x1 = create_buffer_resource_from_addr(
-                        peer_va(pe, off_ctl),
-                        num_records_bytes=npes * SEGS_PAD * 4,
-                    )
-                    buffer_store(
-                        vec,
-                        rsrc_x1,
-                        fx.Int32(rank * SEGS_PAD + 128 * j) + lane * fx.Int32(4),
-                        cache_modifier=SCOPE_SYS,
-                    )
-                for q in range_constexpr(4):
+                for j in range_constexpr(SEGS_PAD // 128):
+                    for q in range_constexpr(4):
+                        c_ = cvs[4 * j + q]
+                        c_ = fx.Int32(
+                            (c_ > fx.Int32(0xFFFF)).select(fx.Int32(0xFFFF), c_)
+                        )
+                        comm_ops.store_i32_lds(
+                            fx.Int64(
+                                l_hist
+                                + (fx.Int32(128 * j + q) + lane * fx.Int32(4))
+                                * fx.Int32(4)
+                            ),
+                            (tag16 << fx.Int32(16)) | c_,
+                        )
+                for q in range_constexpr(len(cws)):
                     buffer_store(
                         fx.Int32(0),
                         rsrc_ctl,
-                        cw[q],
+                        cws[q],
                         cache_modifier=SCOPE_DEV,
                     )
+            _rawbar()
+            for pe in range_constexpr(npes):
+                if wave == fx.Int32(pe % 4):
+                    TDM.tdm_store(
+                        TDM.tdm_group0(
+                            l_hist,
+                            peer_va(pe, off_ctl) + fx.Int64(rank * SEGS_PAD * 4),
+                        ),
+                        TDM.tdm_group1(32, SEGS_PAD // 32, 4),
+                    )
+                    rocdl.s_nop(0)
+            # The row leaves LDS before the CTA reuses it.
+            TDM.tdm_wait(0)
+            _rawbar()
             stamp(23)
     # ---- CTA 0: X1 from every source -> every destination's
     # layout (the staged compact one: expert-major, each expert
@@ -295,29 +311,27 @@ def produce(kc, n_mine, n_routes):
                 )
             return fx.Int32(ballot(T.i32, badl != fx.Int32(0)))
 
-        for sj in range_constexpr((npes + 3) // 4):
-            s_ = wave + fx.Int32(4 * sj)
-            if s_ < fx.Int32(npes):
-                for j in range_constexpr(SEGS_PAD // 128):
-                    w0 = (
-                        s_ * fx.Int32(SEGS_PAD) + fx.Int32(128 * j) + lane * fx.Int32(4)
-                    )
-                    v4 = x1_load(w0)
-                    bad = x1_bad(v4)
-                    t_end = spin_end()
-                    live = fx.Int32(1)
-                    while (bad != fx.Int32(0)) & (live != fx.Int32(0)):
-                        fx.rocdl.s_sleep(LEAD_SLEEP)
-                        v4 = x1_load(w0)
-                        bad = x1_bad(v4)
-                        live = alive(t_end)
-                    if bad != fx.Int32(0):
-                        spin_fail(0)
-                    for q in range_constexpr(4):
-                        comm_ops.store_i32_lds(
-                            fx.Int64(l_m + (w0 + fx.Int32(q)) * fx.Int32(4)),
-                            fx.Int32(v4[q]) & fx.Int32(0xFFFF),
-                        )
+        # Every thread polls its share of the whole matrix, 16 B at a time,
+        # so the sources' rows are waited on together, not a wave's
+        # sources one after another.
+        for qq in range(tid, npes * SEGS_PAD // 4, 4 * WAVE):
+            w0 = qq * fx.Int32(4)
+            v4 = x1_load(w0)
+            bad = x1_bad(v4)
+            t_end = spin_end()
+            live = fx.Int32(1)
+            while (bad != fx.Int32(0)) & (live != fx.Int32(0)):
+                fx.rocdl.s_sleep(LEAD_SLEEP)
+                v4 = x1_load(w0)
+                bad = x1_bad(v4)
+                live = alive(t_end)
+            if bad != fx.Int32(0):
+                spin_fail(0)
+            for q in range_constexpr(4):
+                comm_ops.store_i32_lds(
+                    fx.Int64(l_m + (w0 + fx.Int32(q)) * fx.Int32(4)),
+                    fx.Int32(v4[q]) & fx.Int32(0xFFFF),
+                )
         _rawbar()
         stamp(20)
         for dj in range_constexpr((npes + 3) // 4):
