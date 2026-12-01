@@ -390,6 +390,18 @@ STREAM_TILES = {
 }
 
 
+#: compact's reduce: (token, 512-element chunk) items a wave loads before it
+#: sums them, by (hidden, inter). Each item holds all top-k slots in registers,
+#: so with Kimi-K3's top-16 one item a pass is faster than two. Kimi-K3 SiTUv2,
+#: EP4 simulating EP8 / EP16, steady state, us a layer, 2 -> 1 (same bits):
+#: EP8 512 tokens per rank 263.7 -> 257.0, 640 277.1 -> 270.9, 1024 408.5 ->
+#: 403.5; EP16 256 162.9 -> 161.9, 512 235.2 -> 232.2.
+REDUCE_ITEMS = {
+    (3584, 3072): 1,  # Kimi-K3
+    None: 2,
+}
+
+
 def _pow2_at_least(n: int, lo: int) -> int:
     p = lo
     while p < n:

@@ -336,9 +336,11 @@ def make_megakernel(
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps
     # the VGPRs.
     WPE = int(ctas_per_cu)
-    # (token, chunk) items a reduce wave loads at once; compact's waves own
-    # several items each.
-    RED_UN = 2 if COMPACT else 1
+    # (token, chunk) items a reduce wave loads at once (config.REDUCE_ITEMS,
+    # by shape, for compact).
+    from .config import REDUCE_ITEMS
+
+    RED_UN = REDUCE_ITEMS.get((H, I), REDUCE_ITEMS[None]) if COMPACT else 1
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
     RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) >= 1 << 31)
@@ -356,6 +358,7 @@ def make_megakernel(
             ("ep", EARLY, 1),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("li", int(lds_interleave2), 0),
+            ("ru", RED_UN, 2 if COMPACT else 1),
         )
         if val != default
     )
