@@ -54,8 +54,9 @@ __all__ = [
 ]
 
 
-# gfx115x targets with a known LDS capacity; the kernels are tested on gfx1151.
-_SUPPORTED_GFX = ("gfx1150", "gfx1151")
+# gfx115x targets with a known LDS capacity. gfx1152 is enabled by analogy
+# with gfx1150/gfx1153 (same ISA, 64 KiB LDS) and not tested on hardware.
+_SUPPORTED_GFX = ("gfx1150", "gfx1151", "gfx1152", "gfx1153")
 
 
 def flydsl_rdna_moe_supported() -> bool:
@@ -513,15 +514,27 @@ def topk_weighted_sum(
     _topk_sum(out, rows, topk_weights, topk_ids)
 
 
-def _row_path_max_tokens(N: int) -> int:
+def _row_path_max_tokens(N: int, group_size: int) -> int:
     """Most tokens the row and top-k-sum kernels take before the grouped
     GEMM is faster. Measured on a gfx1150 Radeon 890M at 2.2 GHz (hidden
     2048/2816, top 8): the grouped GEMM wins from 4 tokens at intermediate
     sizes 704 and 768 (3-5% at 4 tokens, 2-10% at 5), while at 512 the row
     path stays 0-17% faster up to 5 tokens. Other sizes above 512 are
-    assumed to follow 704/768."""
-    if N > 512 and get_gfx_runtime() == "gfx1150":
+    assumed to follow 704/768.
+
+    On a gfx1153 Radeon 820M (one WGP, clock not pinned) the grouped GEMM
+    wins from 2 tokens at intermediate sizes 768 and 1024 with groups of
+    128 (5-30% at 2 to 5 tokens); larger groups and other sizes above 512
+    are assumed to follow. Groups of 32 with zero points and of 64
+    without keep the row path at least as fast up to 5 tokens; groups of 64
+    with zero points (3-12% slower at 3 to 5 tokens at 704) are not told
+    apart, as the path does not depend on zero points. gfx1152 is not
+    measured and keeps the default."""
+    gfx = get_gfx_runtime()
+    if N > 512 and gfx == "gfx1150":
         return 3
+    if N > 512 and group_size >= 128 and gfx == "gfx1153":
+        return 1
     return ROW_PATH_MAX_TOKENS
 
 
@@ -532,7 +545,7 @@ def flydsl_rdna_moe_path(
     the top-k sum), ``"row"`` (row GEMMs, ``topk_weighted_sum``) or
     ``"grouped"``. The row and reduce kernels need their operands in LDS."""
     lds = lds_capacity_bytes()
-    if M > _row_path_max_tokens(N) or row_lds_bytes(K, group_size) > lds:
+    if M > _row_path_max_tokens(N, group_size) or row_lds_bytes(K, group_size) > lds:
         return "grouped"
     if (
         top_k <= MAX_REDUCE_ROWS
