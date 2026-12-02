@@ -830,9 +830,9 @@ def test_mha_v4_k_smooth_mean_matches_reference(
 @parametrize(
     "batch,seq,heads,head_dim",
     [
-        (3, 2048, 4, 256),
+        (40, 2048, 4, 256),
         (200, 300, 5, 128),
-        (1100, 64, 8, 64),
+        (70, 3000, 8, 64),
     ],
 )
 def test_mha_v4_k_smooth_mean_ignores_the_batch(batch, seq, heads, head_dim):
